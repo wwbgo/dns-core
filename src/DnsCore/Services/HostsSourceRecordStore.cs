@@ -79,6 +79,19 @@ public sealed class HostsSourceRecordStore(
         }
     }
 
+    public async Task<IReadOnlyList<string>> GetSourceIdsAsync()
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            return [.. _recordsBySource.Keys];
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
     public async Task<IReadOnlyList<HostsOwnedRecord>> GetSourceRecordsAsync(string sourceId)
     {
         await _lock.WaitAsync();
@@ -107,6 +120,26 @@ public sealed class HostsSourceRecordStore(
             return _sourceIdsByRecord.TryGetValue(key, out var owners)
                 ? [.. owners]
                 : [];
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <summary>读取同一记录在各来源中配置的 TTL/权重，可排除正在清理的来源。</summary>
+    public async Task<IReadOnlyList<HostsOwnedRecord>> GetOwnedRecordsAsync(
+        string domain, DnsRecordType type, string value, string? excludedSourceId = null)
+    {
+        var key = GetRecordKey(domain, type, value);
+        await _lock.WaitAsync();
+        try
+        {
+            return _recordsBySource
+                .Where(pair => !string.Equals(pair.Key, excludedSourceId, StringComparison.OrdinalIgnoreCase)
+                    && pair.Value.ContainsKey(key))
+                .Select(pair => pair.Value[key])
+                .ToArray();
         }
         finally
         {
@@ -171,29 +204,43 @@ public sealed class HostsSourceRecordStore(
         }
     }
 
+    /// <summary>持久化成功后才提交归属移除；保存失败恢复内存索引，允许再次清理。</summary>
+    public async Task RemoveSourceRecordsAndSaveAsync(string sourceId, IReadOnlyList<string> keys)
+    {
+        var keysToRemove = keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        await _lock.WaitAsync();
+        try
+        {
+            var previous = _recordsBySource.TryGetValue(sourceId, out var records)
+                ? records.Where(pair => keysToRemove.Contains(pair.Key)).ToArray()
+                : [];
+            foreach (var (key, _) in previous)
+                RemoveFromIndexes(sourceId, key);
+
+            try
+            {
+                await SaveCoreAsync();
+            }
+            catch
+            {
+                foreach (var (key, record) in previous)
+                    AddToIndexes(sourceId, key, record);
+                throw;
+            }
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
     /// <summary>移除来源对记录的归属；返回该记录剩余的归属来源数。</summary>
     public async Task<int> RemoveOwnershipAsync(string sourceId, string key)
     {
         await _lock.WaitAsync();
         try
         {
-            if (_recordsBySource.TryGetValue(sourceId, out var records))
-            {
-                records.Remove(key);
-                if (records.Count == 0)
-                    _recordsBySource.Remove(sourceId);
-            }
-
-            if (_sourceIdsByRecord.TryGetValue(key, out var owners))
-            {
-                owners.Remove(sourceId);
-                if (owners.Count == 0)
-                    _sourceIdsByRecord.Remove(key);
-            }
-
-            return _sourceIdsByRecord.TryGetValue(key, out var current)
-                ? current.Count
-                : 0;
+            return RemoveFromIndexes(sourceId, key);
         }
         finally
         {
@@ -206,16 +253,50 @@ public sealed class HostsSourceRecordStore(
         await _lock.WaitAsync();
         try
         {
-            var directory = Path.GetDirectoryName(filePath);
-            if (!string.IsNullOrEmpty(directory))
-                Directory.CreateDirectory(directory);
-
-            var json = JsonSerializer.Serialize(_recordsBySource, _jsonOptions);
-            await File.WriteAllTextAsync(filePath, json);
+            await SaveCoreAsync();
         }
         finally
         {
             _lock.Release();
+        }
+    }
+
+    private int RemoveFromIndexes(string sourceId, string key)
+    {
+        if (_recordsBySource.TryGetValue(sourceId, out var records))
+        {
+            records.Remove(key);
+            if (records.Count == 0)
+                _recordsBySource.Remove(sourceId);
+        }
+
+        if (_sourceIdsByRecord.TryGetValue(key, out var owners))
+        {
+            owners.Remove(sourceId);
+            if (owners.Count == 0)
+                _sourceIdsByRecord.Remove(key);
+        }
+
+        return _sourceIdsByRecord.TryGetValue(key, out var current) ? current.Count : 0;
+    }
+
+    private async Task SaveCoreAsync()
+    {
+        var directory = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(directory))
+            Directory.CreateDirectory(directory);
+
+        var temporaryPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            var json = JsonSerializer.Serialize(_recordsBySource, _jsonOptions);
+            await File.WriteAllTextAsync(temporaryPath, json);
+            File.Move(temporaryPath, filePath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+                File.Delete(temporaryPath);
         }
     }
 

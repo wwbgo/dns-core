@@ -37,6 +37,9 @@ scripts/
 *.sh
 *.bat
 
+# Runtime persistence
+**/data/
+
 # Test data
 test-data/
 tests/PersistenceTest/

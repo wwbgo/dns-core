@@ -678,8 +678,13 @@ function renderHostsSources(sources) {
                     <svg aria-hidden="true"><use href="#i-upload"/></svg>
                     <span>导入</span>
                 </button>
+                <button type="button" class="btn btn--sm btn--danger-ghost" data-action="clear"
+                        data-id="${escapeHtml(source.id)}" data-name="${escapeHtml(source.name)}">
+                    <svg aria-hidden="true"><use href="#i-trash"/></svg>
+                    <span>清理记录</span>
+                </button>
                 <button type="button" class="btn btn--sm btn--danger-ghost" data-action="delete"
-                        data-id="${escapeHtml(source.id)}">
+                        data-id="${escapeHtml(source.id)}" data-name="${escapeHtml(source.name)}">
                     <svg aria-hidden="true"><use href="#i-trash"/></svg>
                     <span>删除</span>
                 </button>
@@ -885,23 +890,71 @@ async function handleHostsSourceAction(event) {
         return;
     }
 
+    if (button.dataset.action === 'clear') {
+        const id = button.dataset.id;
+        if (!id || button.disabled) return;
+        const name = button.dataset.name || '此来源';
+        if (!confirm(`确定清理“${name}”导入的记录吗？其他来源共享的记录会保留。来源配置及同步状态不变，下次同步会重新导入。`)) return;
+
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+        try {
+            const response = await apiFetch(`/api/hosts/sources/${encodeURIComponent(id)}/clear`, {
+                method: 'POST'
+            });
+            if (!response.ok) {
+                const error = await response.json().catch(() => ({}));
+                throw new Error(error.error || `HTTP ${response.status}`);
+            }
+
+            const result = await response.json();
+            if (result.errors?.length) {
+                showToast(`已清理 ${result.removed} 条，保留共享 ${result.retained} 条，失败 ${result.errors.length} 条: ${result.errors[0]}`, 'error');
+            } else {
+                showToast(`已清理 ${result.removed} 条，保留共享 ${result.retained} 条`, 'success');
+            }
+            await Promise.all([loadRecords(true), loadHostsSources()]);
+        } catch (error) {
+            if (error.message !== 'Unauthorized') {
+                console.error('清理 hosts 来源记录失败:', error);
+                showToast(`清理失败: ${error.message}`, 'error');
+            }
+        } finally {
+            button.disabled = false;
+            button.removeAttribute('aria-busy');
+        }
+        return;
+    }
+
     if (button.dataset.action === 'delete') {
         const id = button.dataset.id;
-        if (!id) return;
+        if (!id || button.disabled) return;
+        const name = button.dataset.name || '此来源';
+        if (!confirm(`确定删除“${name}”并清理其导入的记录吗？其他来源共享的记录会保留。`)) return;
 
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
         try {
             const response = await apiFetch(`/api/hosts/sources/${encodeURIComponent(id)}`, {
                 method: 'DELETE'
             });
 
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            showToast('hosts URL 来源已删除', 'success');
-            await loadHostsSources();
+            if (!response.ok) {
+                const error = await response.json().catch(() => ({}));
+                throw new Error(error.error || `HTTP ${response.status}`);
+            }
+            showToast('来源已删除，相关记录已清理，共享记录保留', 'success');
+            if (editingSourceId === id) resetHostsSourceForm();
+            await Promise.all([loadRecords(true), loadHostsSources()]);
         } catch (error) {
             if (error.message !== 'Unauthorized') {
                 console.error('删除 hosts 来源失败:', error);
-                showToast('删除失败', 'error');
+                showToast(`删除失败: ${error.message}`, 'error');
+                await Promise.all([loadRecords(true), loadHostsSources()]);
             }
+        } finally {
+            button.disabled = false;
+            button.removeAttribute('aria-busy');
         }
     }
 }

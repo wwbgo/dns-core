@@ -63,6 +63,41 @@ public sealed class HostsSourceStoreTests : IDisposable
         source.Ttl.Should().Be(3600);
     }
 
+    [Fact]
+    public async Task RemoveAsync_ShouldKeepSourceWhenConfigurationSaveFails()
+    {
+        var path = Path.Combine(_dir, "sources.json");
+        var store = new HostsSourceStore(new Mock<ILogger<HostsSourceStore>>().Object, path);
+        var source = await store.AddAsync("one", "https://example.com/one", 60, 60);
+        File.Move(path, path + ".saved");
+        Directory.CreateDirectory(path);
+        try
+        {
+            var remove = () => store.RemoveAsync(source.Id);
+            await remove.Should().ThrowAsync<Exception>()
+                .Where(ex => ex is IOException || ex is UnauthorizedAccessException);
+            (await store.GetAsync(source.Id)).Should().NotBeNull();
+        }
+        finally
+        {
+            Directory.Delete(path);
+            File.Move(path + ".saved", path);
+        }
+    }
+
+    [Theory]
+    [InlineData("[]", true)]
+    [InlineData("null", false)]
+    [InlineData("{", false)]
+    public async Task LoadAsync_ShouldOnlyAllowOrphanCleanupAfterReadingValidSourceList(string json, bool safe)
+    {
+        var path = Path.Combine(_dir, "sources.json");
+        await File.WriteAllTextAsync(path, json);
+        var store = new HostsSourceStore(new Mock<ILogger<HostsSourceStore>>().Object, path);
+        await store.LoadAsync();
+        store.LoadedSuccessfully.Should().Be(safe);
+    }
+
     public void Dispose()
     {
         try

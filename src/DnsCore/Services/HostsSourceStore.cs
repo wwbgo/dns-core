@@ -19,17 +19,23 @@ public sealed class HostsSourceStore(
 
     private List<HostsSource> _sources = [];
 
+    /// <summary>仅在成功读取有效的来源列表后允许清理历史孤立记录。</summary>
+    public bool LoadedSuccessfully { get; private set; }
+
     public async Task LoadAsync()
     {
         await _lock.WaitAsync();
         try
         {
+            LoadedSuccessfully = false;
             if (!File.Exists(filePath))
                 return;
 
             var json = await File.ReadAllTextAsync(filePath);
-            _sources = JsonSerializer.Deserialize<List<HostsSource>>(json, _jsonOptions) ?? [];
+            _sources = JsonSerializer.Deserialize<List<HostsSource>>(json, _jsonOptions)
+                ?? throw new InvalidDataException("Hosts source configuration must contain a JSON list");
             NormalizeLoadedSources();
+            LoadedSuccessfully = true;
         }
         catch (Exception ex)
         {
@@ -112,11 +118,22 @@ public sealed class HostsSourceStore(
         await _lock.WaitAsync();
         try
         {
-            var removed = _sources.RemoveAll(s => s.Id == id) > 0;
-            if (removed)
-                await SaveAsync();
+            var previous = _sources;
+            var updated = _sources.Where(source => source.Id != id).ToList();
+            if (updated.Count == previous.Count)
+                return false;
 
-            return removed;
+            _sources = updated;
+            try
+            {
+                await SaveAsync();
+            }
+            catch
+            {
+                _sources = previous;
+                throw;
+            }
+            return true;
         }
         finally
         {
@@ -251,8 +268,18 @@ public sealed class HostsSourceStore(
         if (!string.IsNullOrEmpty(directory))
             Directory.CreateDirectory(directory);
 
-        var json = JsonSerializer.Serialize(_sources, _jsonOptions);
-        await File.WriteAllTextAsync(filePath, json);
+        var temporaryPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            var json = JsonSerializer.Serialize(_sources, _jsonOptions);
+            await File.WriteAllTextAsync(temporaryPath, json);
+            File.Move(temporaryPath, filePath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+                File.Delete(temporaryPath);
+        }
     }
 
     private static void Validate(

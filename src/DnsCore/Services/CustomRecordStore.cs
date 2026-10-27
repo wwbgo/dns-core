@@ -20,6 +20,7 @@ public sealed class CustomRecordStore(
     private readonly ConcurrentDictionary<string, byte> _domainIndex = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ImmutableList<DnsRecord>> _recordsByDomain = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _persistLock = new(1, 1);
+    private int _persistenceFailed;
 
     /// <summary>从持久化存储加载记录</summary>
     public async Task LoadFromPersistenceAsync()
@@ -59,7 +60,7 @@ public sealed class CustomRecordStore(
     }
 
     /// <summary>保存到持久化存储</summary>
-    private async Task SaveToPersistenceAsync()
+    private async Task SaveToPersistenceAsync(bool throwOnError = false, bool onlyIfFailed = false)
     {
         if (repository is null)
             return;
@@ -67,13 +68,20 @@ public sealed class CustomRecordStore(
         await _persistLock.WaitAsync();
         try
         {
+            if (onlyIfFailed && Volatile.Read(ref _persistenceFailed) == 0)
+                return;
+
             var allRecords = GetAllRecords().ToList();
             await repository.SaveAllAsync(allRecords);
+            Volatile.Write(ref _persistenceFailed, 0);
             logger.LogDebug("Saved {Count} records to persistence storage", allRecords.Count);
         }
         catch (Exception ex)
         {
+            Volatile.Write(ref _persistenceFailed, 1);
             logger.LogError(ex, "Failed to save records to persistence storage");
+            if (throwOnError)
+                throw;
         }
         finally
         {
@@ -358,6 +366,67 @@ public sealed class CustomRecordStore(
 
         throw new InvalidOperationException(
             $"删除记录失败：超过最大重试次数 ({MaxRetries})，存在高并发冲突");
+    }
+
+    /// <summary>按域名、类型和值替换所有 TTL/权重变体；持久化失败向调用方报告。</summary>
+    public async Task ReplaceMatchingRecordsAsync(DnsRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        await UpdateMatchingRecordsAsync(record.Domain, record.Type, record.Value, record);
+    }
+
+    /// <summary>删除同值的所有记录变体；即使内存已无记录也重试持久化。</summary>
+    public Task<int> RemoveMatchingRecordsAsync(string domain, DnsRecordType type, string value)
+        => UpdateMatchingRecordsAsync(domain, type, value, replacement: null);
+
+    private async Task<int> UpdateMatchingRecordsAsync(
+        string domain, DnsRecordType type, string value, DnsRecord? replacement)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(domain);
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+        var normalizedDomain = NormalizeDomain(domain);
+        var key = GetKey(normalizedDomain, type);
+
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            _records.TryGetValue(key, out var existing);
+            var matches = existing?.Where(r => string.Equals(r.Value, value, StringComparison.Ordinal)).ToArray() ?? [];
+            var updated = existing?.RemoveAll(r => string.Equals(r.Value, value, StringComparison.Ordinal))
+                ?? ImmutableList<DnsRecord>.Empty;
+            if (replacement is not null)
+                updated = updated.Add(replacement);
+
+            if (replacement is null ? matches.Length == 0 : matches.Length == 1 && matches[0] == replacement)
+            {
+                await SaveToPersistenceAsync(throwOnError: true, onlyIfFailed: true);
+                return matches.Length;
+            }
+
+            var changed = existing is null
+                ? updated.IsEmpty || _records.TryAdd(key, updated)
+                : updated.IsEmpty
+                    ? ((ICollection<KeyValuePair<RecordKey, ImmutableList<DnsRecord>>>)_records)
+                        .Remove(KeyValuePair.Create(key, existing))
+                    : _records.TryUpdate(key, updated, existing);
+            if (!changed)
+            {
+                await Task.Yield();
+                continue;
+            }
+
+            foreach (var match in matches)
+                RemoveDomainRecordFromIndex(normalizedDomain, match);
+            if (replacement is not null)
+                RegisterDomainRecord(replacement);
+            else
+                RemoveDomainIndexIfUnused(normalizedDomain);
+
+            // 失败时内存已更新，但调用方仍保留归属；再次调用必须保存，即使已无匹配项。
+            await SaveToPersistenceAsync(throwOnError: true);
+            return matches.Length;
+        }
+
+        throw new InvalidOperationException("Updating matching records failed due to concurrent changes");
     }
 
     /// <summary>删除指定值的单条记录（同步版本）</summary>

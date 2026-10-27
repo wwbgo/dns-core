@@ -13,6 +13,14 @@ public sealed record HostsImportResult(
     IReadOnlyList<string> Errors);
 
 /// <summary>
+/// 来源记录清理结果；仍由其他来源拥有的记录会保留。
+/// </summary>
+public sealed record HostsCleanupResult(
+    int Removed,
+    int Retained,
+    IReadOnlyList<string> Errors);
+
+/// <summary>
 /// 将 hosts 文本或 URL 内容导入到自定义 DNS 记录。
 /// </summary>
 public sealed class HostsImportService(
@@ -20,7 +28,8 @@ public sealed class HostsImportService(
     CustomRecordStore recordStore,
     IHttpClientFactory? httpClientFactory = null,
     bool allowLoopback = false,
-    HostsSourceRecordStore? recordOwnershipStore = null)
+    HostsSourceRecordStore? recordOwnershipStore = null,
+    HostsSourceStore? sourceStore = null)
 {
     public const string HostsFileImportSourceId = "__hosts_file_import__";
     public const string HostsUrlImportSourceId = "__hosts_url_import__";
@@ -86,6 +95,118 @@ public sealed class HostsImportService(
         return new HostsImportResult(result.Imported, result.SkippedDuplicates, [.. parsed.Errors, .. result.Errors]);
     }
 
+    /// <summary>
+    /// 清理指定自动同步来源的记录，保留其他来源共享的记录。
+    /// 不修改来源配置或同步状态，下一次同步仍可重新导入。
+    /// </summary>
+    public async Task<HostsCleanupResult> ClearSourceAsync(string sourceId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
+        if (sourceId is HostsFileImportSourceId or HostsUrlImportSourceId)
+            throw new ArgumentException("Only automatic hosts sources can be cleared", nameof(sourceId));
+
+        if (recordOwnershipStore is null)
+            throw new InvalidOperationException("HostsSourceRecordStore is not configured; source cleanup is unavailable");
+
+        // 与差异同步共用锁，防止清理时后台同步重建或移除归属。
+        await _reconcileLock.WaitAsync();
+        try
+        {
+            return await ClearSourceCoreAsync(sourceId);
+        }
+        finally
+        {
+            _reconcileLock.Release();
+        }
+    }
+
+    private async Task<HostsCleanupResult> ClearSourceCoreAsync(string sourceId)
+    {
+        var records = await recordOwnershipStore!.GetSourceRecordsAsync(sourceId);
+        var removed = 0;
+        var retained = 0;
+        List<string> errors = [];
+        List<string> clearedKeys = [];
+
+        foreach (var record in records)
+        {
+            try
+            {
+                var result = await RemoveOwnedRecordAsync(sourceId, record);
+                removed += result.Removed;
+                if (result.Retained)
+                    retained++;
+                clearedKeys.Add(GetOwnedKey(record));
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{record.Domain} {record.Type} {record.Value}: {ex.Message}");
+                logger.LogError(ex, "Failed to clear hosts source record: {SourceId} {Domain} {Type} {Value}",
+                    sourceId, record.Domain, record.Type, record.Value);
+            }
+        }
+
+        await recordOwnershipStore.RemoveSourceRecordsAndSaveAsync(sourceId, clearedKeys);
+        logger.LogInformation(
+            "hosts source cleanup completed: {SourceId}, removed {Removed}, retained shared {Retained}, errors {Errors}",
+            sourceId, removed, retained, errors.Count);
+        return new HostsCleanupResult(removed, retained, errors);
+    }
+
+    public async Task<bool> DeleteSourceAsync(string sourceId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceId);
+        if (sourceStore is null || recordOwnershipStore is null)
+            throw new InvalidOperationException("Hosts source stores are not configured");
+
+        await _reconcileLock.WaitAsync();
+        try
+        {
+            if (await sourceStore.GetAsync(sourceId) is null)
+                return false;
+
+            var result = await ClearSourceCoreAsync(sourceId);
+            if (result.Errors.Count > 0)
+                throw new InvalidOperationException($"Source was not deleted because record cleanup failed: {string.Join("; ", result.Errors.Take(3))}");
+
+            return await sourceStore.RemoveAsync(sourceId);
+        }
+        finally
+        {
+            _reconcileLock.Release();
+        }
+    }
+
+    public async Task<HostsCleanupResult> ClearOrphanedSourcesAsync()
+    {
+        if (sourceStore is null || recordOwnershipStore is null)
+            throw new InvalidOperationException("Hosts source stores are not configured");
+
+        await _reconcileLock.WaitAsync();
+        try
+        {
+            var removed = 0;
+            var retained = 0;
+            List<string> errors = [];
+            foreach (var id in await recordOwnershipStore.GetSourceIdsAsync())
+            {
+                if (id is HostsFileImportSourceId or HostsUrlImportSourceId
+                    || await sourceStore.GetAsync(id) is not null)
+                    continue;
+
+                var result = await ClearSourceCoreAsync(id);
+                removed += result.Removed;
+                retained += result.Retained;
+                errors.AddRange(result.Errors);
+            }
+            return new HostsCleanupResult(removed, retained, errors);
+        }
+        finally
+        {
+            _reconcileLock.Release();
+        }
+    }
+
     private async Task<HostsImportResult> ImportUrlCoreAsync(string? sourceId, string url, int ttl)
     {
         if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
@@ -120,6 +241,10 @@ public sealed class HostsImportService(
         await _reconcileLock.WaitAsync();
         try
         {
+            // 下载在锁外进行；来源可能已被删除，提交记录前必须在同一锁内复查。
+            if (sourceStore is not null && await sourceStore.GetAsync(sourceId) is null)
+                throw new InvalidOperationException("Hosts source no longer exists");
+
             var desired = parsedRecords
                 .GroupBy(GetDnsKey, StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First() with { TTL = NormalizeTtl(ttl), Weight = 1 })
@@ -134,78 +259,66 @@ public sealed class HostsImportService(
             var skipped = 0;
             var errors = new List<string>();
 
+            List<string> removedKeys = [];
             foreach (var old in previous)
             {
                 var key = GetOwnedKey(old);
                 if (desiredByKey.ContainsKey(key))
                     continue;
 
-                var remainingOwners = await recordOwnershipStore.RemoveOwnershipAsync(sourceId, key);
-                if (remainingOwners == 0)
+                try
                 {
-                    try
-                    {
-                        if (await recordStore.RemoveRecordAsync(old.Domain, old.Type, old.Value))
-                            removed++;
-                    }
-                    catch (Exception ex)
-                    {
-                        errors.Add($"{old.Domain} {old.Type} {old.Value}: {ex.Message}");
-                    }
+                    var result = await RemoveOwnedRecordAsync(sourceId, old);
+                    removed += result.Removed;
+                    removedKeys.Add(key);
+                }
+                catch (Exception ex)
+                {
+                    errors.Add($"{old.Domain} {old.Type} {old.Value}: {ex.Message}");
                 }
             }
 
+            if (removedKeys.Count > 0)
+                await recordOwnershipStore.RemoveSourceRecordsAndSaveAsync(sourceId, removedKeys);
+
+            var existingKeys = recordStore.GetAllRecords()
+                .Select(GetDnsKey)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var record in desired)
             {
-                var key = GetDnsKey(record);
-
-                if (previousByKey.TryGetValue(key, out var old))
+                try
                 {
-                    if (old.TTL == record.TTL && old.Weight == record.Weight)
+                    var key = GetDnsKey(record);
+                    var owners = await recordOwnershipStore.GetSourceIdsForRecordAsync(
+                        record.Domain, record.Type, record.Value);
+                    var exists = existingKeys.Contains(key);
+
+                    // 未被自动来源管理的现有记录属于手动/一次性导入，不接管也不修改。
+                    if (exists && (owners.Count == 0 || owners.Any(owner =>
+                        owner is HostsFileImportSourceId or HostsUrlImportSourceId)))
                     {
-                        try
-                        {
-                            var exists = recordStore.Query(record.Domain, record.Type)?
-                                .Any(existing => string.Equals(existing.Value, record.Value, StringComparison.Ordinal)) == true;
-
-                            if (exists)
-                            {
-                                skipped++;
-                            }
-                            else
-                            {
-                                await recordStore.AddRecordAsync(record);
-                                imported++;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            errors.Add($"{record.Domain} {record.Type} {record.Value}: {ex.Message}");
-                        }
-
+                        skipped++;
                         continue;
                     }
 
-                    try
-                    {
-                        await recordStore.AddRecordAsync(record);
-                        await recordStore.RemoveRecordAsync(old.Domain, old.Type, old.Value);
-                        await recordOwnershipStore.AddOwnershipAsync(sourceId, ToOwned(record));
-                        updated++;
-                    }
-                    catch (Exception ex)
-                    {
-                        errors.Add($"{record.Domain} {record.Type} {record.Value}: {ex.Message}");
-                    }
-
-                    continue;
-                }
-
-                try
-                {
-                    await recordStore.AddRecordAsync(record);
+                    // 先记录期望归属；记录保存失败时保留此归属，下一轮仍可修复和重试。
                     await recordOwnershipStore.AddOwnershipAsync(sourceId, ToOwned(record));
-                    imported++;
+                    var owned = await recordOwnershipStore.GetOwnedRecordsAsync(
+                        record.Domain, record.Type, record.Value);
+                    var effective = owned.MinBy(item => item.TTL)!;
+                    await recordStore.ReplaceMatchingRecordsAsync(record with
+                    {
+                        TTL = effective.TTL,
+                        Weight = effective.Weight
+                    });
+
+                    if (!exists)
+                        imported++;
+                    else if (previousByKey.TryGetValue(key, out var old)
+                        && (old.TTL != record.TTL || old.Weight != record.Weight))
+                        updated++;
+                    else
+                        skipped++;
                 }
                 catch (Exception ex)
                 {
@@ -229,6 +342,28 @@ public sealed class HostsImportService(
         {
             _reconcileLock.Release();
         }
+    }
+
+    private async Task<(int Removed, bool Retained)> RemoveOwnedRecordAsync(string sourceId, HostsOwnedRecord record)
+    {
+        var remaining = await recordOwnershipStore!.GetOwnedRecordsAsync(
+            record.Domain, record.Type, record.Value, excludedSourceId: sourceId);
+        if (remaining.Count == 0)
+        {
+            var removed = await recordStore.RemoveMatchingRecordsAsync(record.Domain, record.Type, record.Value);
+            return (removed, false);
+        }
+
+        var effective = remaining.MinBy(item => item.TTL)!;
+        await recordStore.ReplaceMatchingRecordsAsync(new DnsRecord
+        {
+            Domain = record.Domain,
+            Type = record.Type,
+            Value = record.Value,
+            TTL = effective.TTL,
+            Weight = effective.Weight
+        });
+        return (0, true);
     }
 
     private async Task<(HostsImportResult Result, List<DnsRecord> AddedRecords)> AddUniqueRecordsAsync(

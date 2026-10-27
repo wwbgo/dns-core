@@ -1926,7 +1926,7 @@ tbody tr:hover .row-del { color: var(--err-fg); border-color: var(--err-line); b
         align-items: stretch;
     }
 
-    .source-item__actions { justify-content: flex-end; }
+    .source-item__actions { justify-content: flex-end; flex-wrap: wrap; }
 
     .form-grid { grid-template-columns: 1fr; }
 

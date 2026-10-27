@@ -113,6 +113,11 @@ app.local A 192.168.1.11 权重 3
 - 选择本地 hosts 文件
 - 从 `http/https` URL 导入
 - 保存 hosts URL 来源，并设置同步周期和 TTL
+- 按来源清理已导入的记录：保留其他来源共享的记录，不删除来源配置，也不改变同步状态；未暂停的来源会在下次同步时重新导入记录
+- 删除自动来源时会一并清理其独有记录和归属信息，其他来源共享的记录保留；清理失败则保留来源配置，避免丢失重试入口；删除前已开始的下载也不会重新导入该来源
+- 启动时会清理旧版本遗留的已删除来源记录；只有来源配置成功加载时才执行，配置缺失或损坏时不推断来源已删除
+- 自动来源不会接管已存在的手动记录或一次性导入记录；多个自动来源共享同一域名、类型和 IP 时合并为一条记录，TTL 采用各来源的最小值
+- 清理遇到持久化失败时会报告错误并保留来源归属，存储恢复后可再次清理；旧版本产生的同值、不同 TTL 记录会在同步或清理时合并处理
 
 hosts 文件格式：
 
@@ -226,6 +231,7 @@ export DNSCORE_API_KEY=你的密钥
 | 获取 hosts 来源 | `GET` | `/api/hosts/sources` |
 | 添加 hosts 来源 | `POST` | `/api/hosts/sources` |
 | 删除 hosts 来源 | `DELETE` | `/api/hosts/sources/{id}` |
+| 清理 hosts 来源记录 | `POST` | `/api/hosts/sources/{id}/clear` |
 | 导入 hosts | `POST` | `/api/hosts/import` |
 
 详细 API 示例见 [docs/API_EXAMPLES.md](docs/API_EXAMPLES.md)。

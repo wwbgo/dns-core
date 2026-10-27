@@ -79,7 +79,8 @@ builder.Services.AddSingleton(sp => new HostsImportService(
     sp.GetRequiredService<CustomRecordStore>(),
     sp.GetRequiredService<IHttpClientFactory>(),
     allowLoopbackHostsImport,
-    sp.GetRequiredService<HostsSourceRecordStore>()));
+    sp.GetRequiredService<HostsSourceRecordStore>(),
+    sp.GetRequiredService<HostsSourceStore>()));
 builder.Services.AddHostedService<HostsSyncService>();
 builder.Services.AddSingleton<DnsCache>();
 builder.Services.AddSingleton<UpstreamDnsResolver>();
@@ -113,6 +114,21 @@ await hostsSourceStore.LoadAsync();
 
 var hostsSourceRecordStore = app.Services.GetRequiredService<HostsSourceRecordStore>();
 await hostsSourceRecordStore.LoadAsync();
+
+// 仅在来源配置可靠加载后清理旧版本遗留的孤立归属，配置损坏时不得猜测来源已删除。
+if (hostsSourceStore.LoadedSuccessfully)
+{
+    try
+    {
+        var cleanup = await app.Services.GetRequiredService<HostsImportService>().ClearOrphanedSourcesAsync();
+        if (cleanup.Errors.Count > 0)
+            app.Logger.LogWarning("Some orphaned hosts records could not be cleaned: {Errors}", string.Join("; ", cleanup.Errors.Take(3)));
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogWarning(ex, "Failed to clean orphaned hosts source records; ownership is retained for retry");
+    }
+}
 
 if (app.Environment.IsDevelopment())
 {
@@ -343,10 +359,36 @@ hostsApi.MapPost("/sources/{id}/import", async (
 })
 .WithName("ImportHostsSource");
 
-hostsApi.MapDelete("/sources/{id}", async (string id, HostsSourceStore store) =>
+hostsApi.MapPost("/sources/{id}/clear", async (
+    string id,
+    HostsSourceStore sourceStore,
+    HostsImportService importer) =>
 {
-    var removed = await store.RemoveAsync(id);
-    return removed ? Results.NoContent() : Results.NotFound();
+    if (await sourceStore.GetAsync(id) is null)
+        return Results.NotFound();
+
+    try
+    {
+        return Results.Ok(await importer.ClearSourceAsync(id));
+    }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+})
+.WithName("ClearHostsSourceRecords");
+
+hostsApi.MapDelete("/sources/{id}", async (string id, HostsImportService importer) =>
+{
+    try
+    {
+        var removed = await importer.DeleteSourceAsync(id);
+        return removed ? Results.NoContent() : Results.NotFound();
+    }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
 })
 .WithName("DeleteHostsSource");
 
