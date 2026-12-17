@@ -33,7 +33,14 @@ public static class IpAddressValidator
 
             foreach (var part in parts)
             {
-                if (part.Length == 0 || part.Length > 3 || !byte.TryParse(part, out _))
+                if (part.Length == 0 || part.Length > 3)
+                    return false;
+
+                // 拒绝前导零：IPAddress.TryParse 会将 "010" 按八进制解析为 8，导致静默指错上游
+                if (part.Length > 1 && part[0] == '0')
+                    return false;
+
+                if (!byte.TryParse(part, out _))
                     return false;
             }
         }
@@ -78,9 +85,10 @@ public static class IpAddressValidator
             if (!seen.Add(canonical))
                 return SettingsValidation.Fail($"Duplicate upstream server address: {trimmed}");
 
-            if ((!allowLoopback && IPAddress.IsLoopback(ip))
-                || ip.Equals(IPAddress.Any)
-                || ip.Equals(IPAddress.IPv6Any))
+            var effectiveIp = ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+            if ((!allowLoopback && IPAddress.IsLoopback(effectiveIp))
+                || effectiveIp.Equals(IPAddress.Any)
+                || effectiveIp.Equals(IPAddress.IPv6Any))
             {
                 return SettingsValidation.Fail($"Upstream server cannot point to local address {trimmed} because it would create a query loop");
             }

@@ -82,13 +82,16 @@ public class ForwardRuleStoreTests : IDisposable
                 store.AddAsync(badDomain, []));
         }
 
-        // 非法上游 IP（inet_aton 简写、域名、回环、通配监听、重复、超限）
+        // 非法上游 IP（inet_aton 简写、前导零八进制、域名、回环含 IPv4-mapped IPv6、通配监听、重复、超限）
         await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["223.5.5"]));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["010.0.0.1"]));
         await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["dns.alidns.com"]));
         await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["127.0.0.1"]));
         await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["::1"]));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["::ffff:127.0.0.1"]));
         await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["0.0.0.0"]));
         await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["::"]));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["::ffff:0.0.0.0"]));
         await Assert.ThrowsAsync<ArgumentException>(() => store.AddAsync("a.example.com", ["223.5.5.5", "223.5.5.5"]));
 
         var tooMany = Enumerable.Range(1, 17).Select(i => $"1.1.1.{i}").ToList();
