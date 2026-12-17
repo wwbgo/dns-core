@@ -326,6 +326,7 @@ DNS_HOST_PORT=5353 WEB_HOST_PORT=8080 podman compose up -d
   - 转发总开关、上游服务器列表（标签式增删 + 常用公共 DNS 快捷添加）
   - 查询模式（顺序尝试 / 并行竞速）、超时设置
   - 显示当前实际生效的上游；保存前有"未保存改动"提示与二次确认警示
+  - 下方独立的「域名转发规则」面板：为泛域名下的特定子域名或更具体子泛域名配置放行规则（可复用全局上游或单独指定公共 DNS），增删改启停即时生效并自动清空 DNS 缓存
 
 ### RESTful API 端点
 
@@ -338,6 +339,11 @@ DNS_HOST_PORT=5353 WEB_HOST_PORT=8080 podman compose up -d
 - `PUT /api/dns/records/{domain}/{type}` - 更新指定记录
 - `GET /api/upstream` - 读取上游 DNS 配置（含实际生效的服务器列表）
 - `PUT /api/upstream` - 修改上游 DNS 配置，**立即生效且持久化**
+- `GET /api/forward-rules` - 获取域名转发规则（条件转发 / 泛域名放行）
+- `POST /api/forward-rules` - 添加域名转发规则，**立即生效且持久化到 `data/forward-rules.json`**
+- `PUT /api/forward-rules/{id}` - 更新域名转发规则
+- `PATCH /api/forward-rules/{id}` - 启用或停用域名转发规则
+- `DELETE /api/forward-rules/{id}` - 删除域名转发规则
 - `GET /api/cache/stats` - 缓存统计（条目数、命中率）
 - `DELETE /api/cache` - 清空 DNS 缓存
 - `GET /api/qps` - 查询量统计（各时间窗口聚合值 + 最近 60 秒逐秒序列）

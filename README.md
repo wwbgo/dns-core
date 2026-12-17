@@ -7,6 +7,7 @@
 - 可视化管理 DNS 记录
 - 支持 A、AAAA、CNAME、TXT、MX、NS、SRV、PTR、CAA
 - 支持泛域名，例如 `*.dev.local`
+- 支持域名转发规则（泛域名放行 / 条件转发），可将泛域名下特定子域名交由公共 DNS 或指定上游解析
 - 支持同一个域名多条 A/AAAA 记录
 - 支持多 IP 权重轮询
 - 支持 hosts 文件粘贴导入
@@ -134,7 +135,7 @@ hosts 文件格式：
 
 的重复记录。
 
-### 上游 DNS
+### 上游 DNS 与域名转发规则
 
 在 `上游 DNS` 菜单中可以：
 
@@ -142,8 +143,9 @@ hosts 文件格式：
 - 添加多个上游 DNS 服务器
 - 选择顺序尝试或并行竞速
 - 设置超时时间
+- 管理**域名转发规则**：为泛域名下的特定子域名（例如 `sub.example.com`，也支持更具体的泛域名如 `*.cloud.example.com`）跳过本地泛域名解析，直接转发至全局上游或规则指定的公共 DNS（如 `223.5.5.5`、`119.29.29.29`）。
 
-本地记录优先级始终高于上游 DNS。
+未配置转发规则时，本地记录优先级高于上游 DNS；命中转发规则时按“最具体匹配优先”判定（精确规则优先于本地宽泛泛域名，覆盖该域名的全部记录类型），且规则修改后立即生效并自动清空 DNS 缓存。
 
 ## 常用 DNS 测试
 
@@ -188,6 +190,17 @@ src/DnsCore/appsettings.json
         "TTL": 3600,
         "Weight": 1
       }
+    ],
+    "ForwardRules": [
+      {
+        "Domain": "sub.example.com",
+        "UpstreamDnsServers": [
+          "223.5.5.5",
+          "119.29.29.29"
+        ],
+        "Enabled": true,
+        "Remark": "跳过本地泛域名，走公共 DNS 解析"
+      }
     ]
   }
 }
@@ -199,6 +212,7 @@ src/DnsCore/appsettings.json
 - `EnableUpstreamDnsQuery`：是否转发上游，默认 `true`
 - `UpstreamDnsServers`：上游 DNS 地址列表，留空使用系统 DNS
 - `CustomRecords`：启动时加载的初始记录
+- `ForwardRules`：启动时加载的初始域名转发规则（运行时持久化到 `data/forward-rules.json`；`UpstreamDnsServers` 留空则复用全局上游）
 - `HostsImport:AllowLoopback`：是否允许导入 `localhost` / `127.0.0.1` URL，默认 `false`
 
 ## 管理 API 安全
@@ -233,6 +247,11 @@ export DNSCORE_API_KEY=你的密钥
 | 删除 hosts 来源 | `DELETE` | `/api/hosts/sources/{id}` |
 | 清理 hosts 来源记录 | `POST` | `/api/hosts/sources/{id}/clear` |
 | 导入 hosts | `POST` | `/api/hosts/import` |
+| 获取域名转发规则 | `GET` | `/api/forward-rules` |
+| 添加域名转发规则 | `POST` | `/api/forward-rules` |
+| 更新域名转发规则 | `PUT` | `/api/forward-rules/{id}` |
+| 启用/停用转发规则 | `PATCH` | `/api/forward-rules/{id}` |
+| 删除域名转发规则 | `DELETE` | `/api/forward-rules/{id}` |
 
 详细 API 示例见 [docs/API_EXAMPLES.md](docs/API_EXAMPLES.md)。
 
