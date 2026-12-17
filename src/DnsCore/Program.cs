@@ -85,6 +85,7 @@ builder.Services.AddHostedService<HostsSyncService>();
 builder.Services.AddSingleton<DnsCache>();
 builder.Services.AddSingleton<UpstreamDnsResolver>();
 builder.Services.AddSingleton<UpstreamSettingsStore>();
+builder.Services.AddSingleton<ForwardRuleStore>();
 builder.Services.AddSingleton<DnsQueryStatistics>();
 builder.Services.AddSingleton<DnsLatencyStatistics>();
 builder.Services.AddSingleton<DnsServer>();
@@ -108,6 +109,9 @@ if (dnsOptions.CustomRecords.Count > 0)
 // 必须在 DnsServer 启动（HostedService）之前完成，否则首批查询会用到旧配置。
 var upstreamSettingsStore = app.Services.GetRequiredService<UpstreamSettingsStore>();
 await upstreamSettingsStore.LoadAsync();
+
+var forwardRuleStore = app.Services.GetRequiredService<ForwardRuleStore>();
+await forwardRuleStore.LoadAsync();
 
 var hostsSourceStore = app.Services.GetRequiredService<HostsSourceStore>();
 await hostsSourceStore.LoadAsync();
@@ -427,6 +431,72 @@ upstreamApi.MapPut("/", async (UpstreamSettings settings, UpstreamSettingsStore 
 })
 .WithName("UpdateUpstreamSettings");
 
+// ==== 域名转发规则（条件转发 / 泛域名放行） ====
+var forwardRulesApi = app.MapGroup("/api/forward-rules").WithTags("Forward Rules");
+
+forwardRulesApi.MapGet("/", (ForwardRuleStore store) => Results.Ok(store.GetAll()))
+    .WithName("GetForwardRules");
+
+forwardRulesApi.MapPost("/", async (ForwardRuleRequest request, ForwardRuleStore store) =>
+{
+    if (request is null)
+        return Results.BadRequest(new { error = "请求体不能为空" });
+
+    try
+    {
+        var rule = await store.AddAsync(
+            request.Domain,
+            request.UpstreamDnsServers,
+            request.Enabled,
+            request.Remark);
+        return Results.Created($"/api/forward-rules/{rule.Id}", rule);
+    }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+})
+.WithName("AddForwardRule");
+
+forwardRulesApi.MapPut("/{id}", async (string id, ForwardRuleRequest request, ForwardRuleStore store) =>
+{
+    if (request is null)
+        return Results.BadRequest(new { error = "请求体不能为空" });
+
+    try
+    {
+        var updated = await store.UpdateAsync(
+            id,
+            request.Domain,
+            request.UpstreamDnsServers,
+            request.Enabled,
+            request.Remark);
+        return updated is null ? Results.NotFound() : Results.Ok(updated);
+    }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+})
+.WithName("UpdateForwardRule");
+
+forwardRulesApi.MapPatch("/{id}", async (string id, ForwardRuleToggleRequest request, ForwardRuleStore store) =>
+{
+    if (request is null)
+        return Results.BadRequest(new { error = "请求体不能为空" });
+
+    var updated = await store.SetEnabledAsync(id, request.Enabled);
+    return updated ? Results.NoContent() : Results.NotFound();
+})
+.WithName("ToggleForwardRule");
+
+forwardRulesApi.MapDelete("/{id}", async (string id, ForwardRuleStore store) =>
+{
+    var removed = await store.RemoveAsync(id);
+    return removed ? Results.NoContent() : Results.NotFound();
+})
+.WithName("DeleteForwardRule");
+
 // ==== 缓存管理 ====
 var cacheApi = app.MapGroup("/api/cache").WithTags("Cache Management");
 
@@ -585,4 +655,17 @@ internal sealed record HostsImportRequest
     public string? Text { get; init; }
     public string? Url { get; init; }
     public int Ttl { get; init; } = 3600;
+}
+
+internal sealed record ForwardRuleRequest
+{
+    public string Domain { get; init; } = string.Empty;
+    public List<string>? UpstreamDnsServers { get; init; }
+    public bool Enabled { get; init; } = true;
+    public string? Remark { get; init; }
+}
+
+internal sealed record ForwardRuleToggleRequest
+{
+    public bool Enabled { get; init; }
 }

@@ -13,7 +13,8 @@ namespace DnsCore.Services;
 public sealed class ForwardRuleStore(
     ILogger<ForwardRuleStore> logger,
     DnsServerOptions options,
-    DnsCache cache)
+    DnsCache cache,
+    UpstreamDnsResolver? resolver = null)
 {
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly JsonSerializerOptions _jsonOptions = new()
@@ -266,6 +267,7 @@ public sealed class ForwardRuleStore(
         _rules = nextRules;
         _snapshot = nextSnapshot;
         cache.Clear();
+        resolver?.PruneSocketPools(GetActiveRuleUpstreamAddresses());
     }
 
     private async Task SaveAtomicAsync(List<DomainForwardRule> rules)
