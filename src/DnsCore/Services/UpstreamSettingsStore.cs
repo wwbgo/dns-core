@@ -105,68 +105,12 @@ public sealed class UpstreamSettingsStore(
             return SettingsValidation.Fail("Timeout must be between 200 and 30000 milliseconds");
 
         var servers = settings.UpstreamDnsServers ?? [];
-
-        if (servers.Count > 16)
-            return SettingsValidation.Fail("At most 16 upstream servers are allowed");
-
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var raw in servers)
-        {
-            if (string.IsNullOrWhiteSpace(raw))
-                return SettingsValidation.Fail("Upstream server address cannot be empty");
-
-            var trimmed = raw.Trim();
-
-            if (!TryParseStrict(trimmed, out var ip))
-                return SettingsValidation.Fail($"Invalid IP address: {trimmed} (a complete IP is required; host names are not supported)");
-
-            if (!seen.Add(ip.ToString()))
-                return SettingsValidation.Fail($"Duplicate upstream server address: {trimmed}");
-
-            // 把上游指向本机会形成查询环：未命中 -> 转发给自己 -> 再次未命中
-            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
-                return SettingsValidation.Fail($"Upstream server cannot point to local address {trimmed} because it would create a query loop");
-        }
+        var serversValidation = IpAddressValidator.ValidateUpstreamServers(servers, out _, out _);
+        if (!serversValidation.IsValid)
+            return serversValidation;
 
         // 关闭上游转发时不要求配置服务器；开启时空列表意味着回落系统 DNS，也是合法的
         return SettingsValidation.Ok;
-    }
-
-    /// <summary>
-    /// 严格解析 IP 地址。
-    ///
-    /// IPAddress.TryParse 接受 inet_aton 简写：
-    /// "223.5.5" 会被解析成 223.5.0.5，"10.1" 会变成 10.0.0.1，且不报错。
-    /// 上游地址少打一位就静默指向另一台服务器，因此 IPv4 必须要求四段完整写法。
-    /// IPv6 的规范形式允许多种等价写法（大小写、:: 压缩），只做格式校验。
-    /// </summary>
-    private static bool TryParseStrict(string value, out IPAddress address)
-    {
-        address = IPAddress.None;
-
-        if (!IPAddress.TryParse(value, out var parsed))
-            return false;
-
-        if (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-        {
-            // 必须是 a.b.c.d 四段，且每段都是 0–255 的十进制且无前导零歧义
-            var parts = value.Split('.');
-            if (parts.Length != 4)
-                return false;
-
-            foreach (var part in parts)
-            {
-                if (part.Length == 0 || part.Length > 3)
-                    return false;
-
-                if (!byte.TryParse(part, out _))
-                    return false;
-            }
-        }
-
-        address = parsed;
-        return true;
     }
 
     /// <summary>保存并立即生效</summary>

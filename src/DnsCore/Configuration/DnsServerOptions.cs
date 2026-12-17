@@ -31,6 +31,7 @@ public class DnsServerOptions
 
     public List<string> UpstreamDnsServers { get; set; } = new();
     public List<DnsRecord> CustomRecords { get; set; } = new();
+    public List<DomainForwardRule> ForwardRules { get; set; } = [];
     public PersistenceOptions Persistence { get; set; } = new();
     public CacheOptions Cache { get; set; } = new();
     public DnsSecurityOptions Security { get; set; } = new();
