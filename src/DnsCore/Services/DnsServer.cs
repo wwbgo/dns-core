@@ -21,7 +21,8 @@ public sealed class DnsServer(
     UpstreamDnsResolver upstreamResolver,
     DnsServerOptions options,
     DnsQueryStatistics statistics,
-    DnsLatencyStatistics latencyStatistics)
+    DnsLatencyStatistics latencyStatistics,
+    ForwardRuleStore? forwardRuleStore = null)
 {
     private UdpClient? _udpServer;
     private TcpListener? _tcpServer;
@@ -658,6 +659,50 @@ public sealed class DnsServer(
 
                     return BuildResponse(query, new List<DnsRecord> { ptrAnswer },
                         DnsResponseCode.NoError, isAuthoritative: true, maxResponseSize);
+                }
+            }
+
+            // 0.5 域名转发规则（条件转发 / 泛域名放行）：
+            // 按“最具体匹配优先”与本地记录比较；转发规则胜出（含同级）时跳过本地泛域名与本地 NODATA，
+            // 把该域名的全部记录类型直接交给指定上游或全局上游解析。
+            var forwardMatch = forwardRuleStore?.Match(question.Name);
+            if (forwardMatch is not null)
+            {
+                var localSpecificity = customRecordStore.GetMostSpecificMatchLevel(question.Name);
+                if (forwardMatch.Specificity >= localSpecificity)
+                {
+                    var hasExplicitUpstreams = forwardMatch.ParsedServers.Length > 0;
+                    if (!hasExplicitUpstreams && !options.EnableUpstreamDnsQuery)
+                    {
+                        logger.LogDebug(
+                            "Forward rule {RuleDomain} uses global upstream but upstream query is disabled; returning SERVFAIL ({Protocol}): {Domain}",
+                            forwardMatch.Rule.Domain, protocol, Sanitize(question.Name));
+
+                        return BuildErrorResponse(query, DnsResponseCode.ServFail, maxResponseSize);
+                    }
+
+                    logger.LogDebug(
+                        "Forwarding query via rule {RuleDomain} ({Protocol}): {Domain} {Type}",
+                        forwardMatch.Rule.Domain, protocol, Sanitize(question.Name), question.Type);
+
+                    var forwarded = await upstreamResolver.QueryAsync(
+                        question.Name,
+                        question.Type,
+                        question.Class,
+                        cancellationToken,
+                        hasExplicitUpstreams ? forwardMatch.ParsedServers : null);
+
+                    if (forwarded is null)
+                    {
+                        logger.LogDebug(
+                            "Forward rule {RuleDomain} upstream query failed; returning SERVFAIL ({Protocol}): {Domain}",
+                            forwardMatch.Rule.Domain, protocol, Sanitize(question.Name));
+
+                        return BuildErrorResponse(query, DnsResponseCode.ServFail, maxResponseSize);
+                    }
+
+                    return BuildResponse(query, forwarded.Answers, forwarded.ResponseCode,
+                        isAuthoritative: false, maxResponseSize);
                 }
             }
 
