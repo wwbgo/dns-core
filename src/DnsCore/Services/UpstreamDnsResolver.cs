@@ -46,6 +46,11 @@ public sealed class UpstreamDnsResolver(
     private const int DnsPort = 53;
     private const int MaxPooledSocketsPerUpstream = 64;
 
+    /// <summary>
+    /// 上游 DNS 端口（默认 53；仅内部集成测试可覆盖为本机随机端口）。
+    /// </summary>
+    internal int UpstreamPort { get; set; } = DnsPort;
+
     // EDNS0 可避免多数应答在传统 512 字节限制下被截断。
     private const int UpstreamUdpPayloadSize = 1232;
 
@@ -103,10 +108,31 @@ public sealed class UpstreamDnsResolver(
     public IReadOnlyList<IPAddress> GetEffectiveServers() => _upstreamServers;
 
     /// <summary>
+    /// 清理不再被全局上游或额外活跃集合（例如转发规则）引用的空闲连接池。
+    /// </summary>
+    internal void PruneSocketPools(IReadOnlySet<IPAddress> activeExtraServers)
+    {
+        var active = new HashSet<IPAddress>(_upstreamServers);
+        foreach (var extra in activeExtraServers)
+            active.Add(extra);
+
+        foreach (var server in _socketPools.Keys.ToArray())
+        {
+            if (!active.Contains(server) && _socketPools.TryRemove(server, out var pool))
+                pool.Close();
+        }
+    }
+
+    /// <summary>
     /// 查询上游。缓存命中（含否定缓存）直接返回。
+    /// 传入非空 <paramref name="overrideServers"/> 时，本次查询发往指定上游列表而非全局上游。
     /// </summary>
     public async Task<UpstreamResponse?> QueryAsync(
-        string domain, DnsRecordType type, ushort classValue = 1, CancellationToken cancellationToken = default)
+        string domain,
+        DnsRecordType type,
+        ushort classValue = 1,
+        CancellationToken cancellationToken = default,
+        IReadOnlyList<IPAddress>? overrideServers = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(domain);
 
@@ -120,7 +146,9 @@ public sealed class UpstreamDnsResolver(
             }
         }
 
-        var servers = _upstreamServers;
+        var servers = overrideServers is { Count: > 0 }
+            ? [.. overrideServers]
+            : _upstreamServers;
         if (servers.Length == 0)
         {
             logger.LogWarning("No upstream DNS servers are available");
@@ -373,7 +401,7 @@ public sealed class UpstreamDnsResolver(
 
         try
         {
-            await tcpClient.ConnectAsync(new IPEndPoint(server, DnsPort), cancellationToken);
+            await tcpClient.ConnectAsync(new IPEndPoint(server, UpstreamPort), cancellationToken);
 
             var stream = tcpClient.GetStream();
             var queryData = BuildQuery(transactionId, domain, type, classValue);
@@ -710,7 +738,8 @@ public sealed class UpstreamDnsResolver(
             server,
             address => new UpstreamSocketPool(
                 address,
-                Math.Clamp(serverOptions.Upstream.MaxConcurrentQueries, 1, MaxPooledSocketsPerUpstream)));
+                Math.Clamp(serverOptions.Upstream.MaxConcurrentQueries, 1, MaxPooledSocketsPerUpstream),
+                UpstreamPort));
 
     public void Dispose()
     {
@@ -741,7 +770,7 @@ public sealed class UpstreamDnsResolver(
         }
     }
 
-    internal sealed class UpstreamSocketPool(IPAddress server, int capacity)
+    internal sealed class UpstreamSocketPool(IPAddress server, int capacity, int port = DnsPort)
     {
         private readonly ConcurrentQueue<UdpClient> _idle = new();
         private readonly SemaphoreSlim _slots = new(Math.Max(1, capacity), Math.Max(1, capacity));
@@ -854,7 +883,7 @@ public sealed class UpstreamDnsResolver(
         private UdpClient CreateConnectedClient()
         {
             var client = new UdpClient(server.AddressFamily);
-            client.Connect(new IPEndPoint(server, DnsPort));
+            client.Connect(new IPEndPoint(server, port));
             return client;
         }
     }

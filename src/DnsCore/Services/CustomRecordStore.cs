@@ -220,13 +220,21 @@ public sealed class CustomRecordStore(
     /// 表现为固定 2 秒卡顿）。
     /// </summary>
     public bool ContainsDomain(string domain)
+        => GetMostSpecificMatchLevel(domain) > 0;
+
+    /// <summary>
+    /// 返回本地域名（任意记录类型，含精确与泛域名）对查询域名的最高匹配具体度：
+    /// 精确匹配返回 int.MaxValue；泛域名匹配返回 *.suffix 中 suffix 的标签数；
+    /// 未命中返回 0。供 DnsServer 与转发规则做“最具体匹配优先”对比。
+    /// </summary>
+    public int GetMostSpecificMatchLevel(string domain)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(domain);
 
         var queryName = NormalizeDomain(domain);
 
         if (_domainIndex.ContainsKey(queryName))
-            return true;
+            return int.MaxValue;
 
         // 与 FindWildcardMatch 一样，从最具体的泛域名开始向宽泛后缀匹配。
         // 通过 _domainIndex 判断，避免每个未命中查询都遍历全部记录类型。
@@ -234,10 +242,20 @@ public sealed class CustomRecordStore(
         {
             var wildcardDomain = string.Concat("*".AsSpan(), queryName.AsSpan(dot));
             if (_domainIndex.ContainsKey(wildcardDomain))
-                return true;
+            {
+                var suffix = queryName.AsSpan(dot + 1);
+                var labels = 1;
+                foreach (var ch in suffix)
+                {
+                    if (ch == '.')
+                        labels++;
+                }
+
+                return labels;
+            }
         }
 
-        return false;
+        return 0;
     }
 
     /// <summary>
