@@ -155,6 +155,8 @@ public sealed class UpstreamDnsResolver(
             return null;
         }
 
+        var cacheGeneration = dnsCache.Generation;
+
         await _concurrencyLimit.WaitAsync(cancellationToken);
         try
         {
@@ -173,7 +175,7 @@ public sealed class UpstreamDnsResolver(
                 return null;
             }
 
-            CacheResponse(domain, type, classValue, result.Response);
+            CacheResponse(domain, type, classValue, result.Response, cacheGeneration);
             return result.Response;
         }
         finally
@@ -182,20 +184,25 @@ public sealed class UpstreamDnsResolver(
         }
     }
 
-    private void CacheResponse(string domain, DnsRecordType type, ushort classValue, UpstreamResponse response)
+    private void CacheResponse(
+        string domain,
+        DnsRecordType type,
+        ushort classValue,
+        UpstreamResponse response,
+        long cacheGeneration)
     {
         if (!serverOptions.Cache.Enabled)
             return;
 
         if (response.HasAnswers)
         {
-            dnsCache.Set(domain, type, response.Answers, classValue);
+            dnsCache.Set(domain, type, response.Answers, classValue, expectedGeneration: cacheGeneration);
             return;
         }
 
         // NXDOMAIN / NODATA 也要缓存，否则不存在的域名每次都打上游
         if (response.ResponseCode is DnsResponseCode.NxDomain or DnsResponseCode.NoError)
-            dnsCache.SetNegative(domain, type, response.ResponseCode, classValue);
+            dnsCache.SetNegative(domain, type, response.ResponseCode, classValue, expectedGeneration: cacheGeneration);
     }
 
     /// <summary>并行竞速：取最先返回的成功应答</summary>

@@ -1340,6 +1340,7 @@ function isValidIp(value) {
 
         return parts.every(p => {
             if (!/^\d{1,3}$/.test(p)) return false;
+            if (p.length > 1 && p.startsWith('0')) return false;
             return Number(p) <= 255;
         });
     }
@@ -1354,7 +1355,14 @@ function isValidIp(value) {
 }
 
 function isLoopback(value) {
-    return value.startsWith('127.') || value === '::1' || value === '0.0.0.0' || value === '::';
+    const normalized = (value || '').trim().toLowerCase();
+    return normalized.startsWith('127.')
+        || normalized === '::1'
+        || normalized === '0.0.0.0'
+        || normalized === '::'
+        || normalized.startsWith('::ffff:127.')
+        || normalized === '::ffff:0.0.0.0'
+        || normalized.startsWith('::ffff:7f');
 }
 
 function collectUpstreamForm() {
@@ -2128,9 +2136,10 @@ async function handleSaveForwardRule(e) {
 async function handleForwardRuleAction(e) {
     const toggleBtn = e.target.closest('.fwd-toggle');
     if (toggleBtn) {
+        if (toggleBtn.disabled) return;
         const id = toggleBtn.dataset.id;
         const nextEnabled = toggleBtn.dataset.enabled !== 'true';
-        await toggleForwardRule(id, nextEnabled);
+        await toggleForwardRule(id, nextEnabled, toggleBtn);
         return;
     }
 
@@ -2143,11 +2152,13 @@ async function handleForwardRuleAction(e) {
 
     const delBtn = e.target.closest('.fwd-del');
     if (delBtn) {
-        await deleteForwardRule(delBtn.dataset.id, delBtn.dataset.domain);
+        if (delBtn.disabled) return;
+        await deleteForwardRule(delBtn.dataset.id, delBtn.dataset.domain, delBtn);
     }
 }
 
-async function toggleForwardRule(id, enabled) {
+async function toggleForwardRule(id, enabled, button) {
+    if (button) button.disabled = true;
     try {
         const response = await apiFetch(`${FORWARD_RULES_API}/${encodeURIComponent(id)}`, {
             method: 'PATCH',
@@ -2168,14 +2179,17 @@ async function toggleForwardRule(id, enabled) {
             console.error('切换转发规则状态失败:', error);
             showToast(`操作失败: ${error.message}`, 'error');
         }
+    } finally {
+        if (button) button.disabled = false;
     }
 }
 
-async function deleteForwardRule(id, domain) {
+async function deleteForwardRule(id, domain, button) {
     if (!confirm(`确定删除域名转发规则 "${domain}" 吗？\n删除后将恢复按本地记录与默认上游解析。`)) {
         return;
     }
 
+    if (button) button.disabled = true;
     try {
         const response = await apiFetch(`${FORWARD_RULES_API}/${encodeURIComponent(id)}`, {
             method: 'DELETE'
@@ -2198,6 +2212,8 @@ async function deleteForwardRule(id, domain) {
             console.error('删除转发规则失败:', error);
             showToast(`删除失败: ${error.message}`, 'error');
         }
+    } finally {
+        if (button) button.disabled = false;
     }
 }
 

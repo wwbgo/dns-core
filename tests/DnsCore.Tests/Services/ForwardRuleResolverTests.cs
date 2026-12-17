@@ -133,6 +133,74 @@ public class ForwardRuleResolverTests
         response!.Answers.Should().ContainSingle(r => r.Value == "198.51.100.7");
     }
 
+    [Fact]
+    public async Task QueryAsync_WhenCacheClearedWhileInFlight_ShouldNotWriteStaleResultBackToCache()
+    {
+        using var mockUpstream = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var mockPort = ((IPEndPoint)mockUpstream.Client.LocalEndPoint!).Port;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var queryReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            var received = await mockUpstream.ReceiveAsync(cts.Token);
+            queryReceived.TrySetResult(true);
+            await releaseReply.Task.WaitAsync(cts.Token);
+
+            var query = DnsMessageParser.Parse(received.Buffer);
+            var q = query.Questions[0];
+            var answer = new DnsRecord
+            {
+                Domain = q.Name,
+                Type = DnsRecordType.A,
+                Value = "198.51.100.99",
+                TTL = 120
+            };
+            var reply = DnsMessageParser.BuildResponse(
+                query.Header,
+                query.Questions,
+                [answer],
+                DnsResponseCode.NoError,
+                isAuthoritative: false,
+                maxSize: 1232,
+                includeEdnsOpt: query.Edns is not null,
+                ednsPayloadSize: DnsLimits.MaxEdnsPayloadSize);
+            await mockUpstream.SendAsync(reply, received.RemoteEndPoint, cts.Token);
+        }, cts.Token);
+
+        var options = new DnsServerOptions
+        {
+            Upstream = new UpstreamOptions { TimeoutMilliseconds = 2000 }
+        };
+        var cache = new DnsCache(new Mock<ILogger<DnsCache>>().Object);
+        using var resolver = new UpstreamDnsResolver(
+            new Mock<ILogger<UpstreamDnsResolver>>().Object,
+            cache,
+            options)
+        {
+            UpstreamPort = mockPort
+        };
+        resolver.SetUpstreamServers(["127.0.0.1"]);
+
+        var queryTask = resolver.QueryAsync("race.example.com", DnsRecordType.A, 1, cts.Token);
+
+        // 等待上游已收到请求但尚未回复，此时清空缓存（模拟转发规则/上游配置变更）
+        await queryReceived.Task.WaitAsync(cts.Token);
+        cache.Clear();
+        releaseReply.TrySetResult(true);
+
+        var response = await queryTask;
+        await serverTask;
+
+        response.Should().NotBeNull();
+        response!.Answers.Should().ContainSingle(r => r.Value == "198.51.100.99");
+
+        // 清空缓存前发出的在途查询不得把旧上游结果回写进缓存
+        cache.Get("race.example.com", DnsRecordType.A).Should().BeNull();
+    }
+
     private static async Task ServeSingleARecordAsync(UdpClient server, string ip, CancellationToken ct)
     {
         var received = await server.ReceiveAsync(ct);

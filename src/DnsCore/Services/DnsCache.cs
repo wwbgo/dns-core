@@ -32,8 +32,15 @@ public sealed class DnsCache
     private readonly ILogger<DnsCache> _logger;
 
     private long _sequence;
+    private long _generation;
     private long _hits;
     private long _misses;
+
+    /// <summary>
+    /// 缓存代际编号；每次 <see cref="Clear"/> 递增。
+    /// 供上游解析器识别“清空缓存前发出的在途查询”，避免旧上游结果在清空后回写缓存。
+    /// </summary>
+    public long Generation => Volatile.Read(ref _generation);
 
     public DnsCache(ILogger<DnsCache> logger, CacheOptions? options = null)
     {
@@ -107,13 +114,18 @@ public sealed class DnsCache
     }
 
     /// <summary>写入正向缓存</summary>
-    public void Set(string domain, DnsRecordType type, List<DnsRecord> records, ushort classValue = 1)
+    public void Set(
+        string domain,
+        DnsRecordType type,
+        List<DnsRecord> records,
+        ushort classValue = 1,
+        long? expectedGeneration = null)
     {
         ArgumentNullException.ThrowIfNull(records);
 
         if (records.Count == 0)
         {
-            SetNegative(domain, type, DnsResponseCode.NoError, classValue);
+            SetNegative(domain, type, DnsResponseCode.NoError, classValue, expectedGeneration);
             return;
         }
 
@@ -124,46 +136,56 @@ public sealed class DnsCache
         var ttl = TimeSpan.FromSeconds(Math.Clamp(smallest, _minTtl.TotalSeconds, _maxTtl.TotalSeconds));
         var key = GetCacheKey(domain, type, classValue);
 
-        Store(key, new CacheEntry
+        if (Store(key, new CacheEntry
         {
             Key = key,
             Records = [.. records],
             ResponseCode = DnsResponseCode.NoError,
             ExpiresAt = DateTime.UtcNow.Add(ttl)
-        });
-
-        _logger.LogDebug("Cached: {Domain} {Type}, TTL: {TTL}s", domain, type, (int)ttl.TotalSeconds);
+        }, expectedGeneration))
+        {
+            _logger.LogDebug("Cached: {Domain} {Type}, TTL: {TTL}s", domain, type, (int)ttl.TotalSeconds);
+        }
     }
 
     /// <summary>
     /// 写入否定缓存（NXDOMAIN / NODATA）。
     /// 原实现完全不缓存否定结果，对不存在域名的重复查询每次都打上游，是典型放大面。
     /// </summary>
-    public void SetNegative(string domain, DnsRecordType type, DnsResponseCode code, ushort classValue = 1)
+    public void SetNegative(
+        string domain,
+        DnsRecordType type,
+        DnsResponseCode code,
+        ushort classValue = 1,
+        long? expectedGeneration = null)
     {
         if (_negativeTtl <= TimeSpan.Zero)
             return;
 
         var key = GetCacheKey(domain, type, classValue);
 
-        Store(key, new CacheEntry
+        if (Store(key, new CacheEntry
         {
             Key = key,
             Records = [],
             ResponseCode = code,
             ExpiresAt = DateTime.UtcNow.Add(_negativeTtl)
-        });
-
-        _logger.LogDebug("Cached negative response: {Domain} {Type} {Code}, TTL: {TTL}s",
-            domain, type, code, (int)_negativeTtl.TotalSeconds);
+        }, expectedGeneration))
+        {
+            _logger.LogDebug("Cached negative response: {Domain} {Type} {Code}, TTL: {TTL}s",
+                domain, type, code, (int)_negativeTtl.TotalSeconds);
+        }
     }
 
-    private void Store(CacheKey key, CacheEntry entry)
+    private bool Store(CacheKey key, CacheEntry entry, long? expectedGeneration)
     {
         var shard = GetShard(key);
 
         lock (shard.Gate)
         {
+            if (expectedGeneration.HasValue && Volatile.Read(ref _generation) != expectedGeneration.Value)
+                return false;
+
             if (shard.Index.TryGetValue(key, out var existing))
             {
                 shard.Lru.Remove(existing);
@@ -175,6 +197,7 @@ public sealed class DnsCache
         }
 
         EvictOverflow();
+        return true;
     }
 
     private void EvictOverflow()
@@ -254,6 +277,10 @@ public sealed class DnsCache
     /// <summary>清空缓存</summary>
     public void Clear()
     {
+        // 先递增代际再逐分片加锁清空：保证任何在 Clear 前读取旧代际的在途查询
+        // 要么在 Clear 拿分片锁前写入并被随后清空，要么在 Clear 之后因代际不匹配被拒绝写入。
+        Interlocked.Increment(ref _generation);
+
         var count = 0;
 
         foreach (var shard in _shards)

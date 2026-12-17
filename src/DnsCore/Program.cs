@@ -455,6 +455,10 @@ forwardRulesApi.MapPost("/", async (ForwardRuleRequest request, ForwardRuleStore
     {
         return Results.BadRequest(new { error = ex.Message });
     }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.Json(new { error = $"保存失败: {ex.Message}" }, statusCode: 500);
+    }
 })
 .WithName("AddForwardRule");
 
@@ -477,6 +481,10 @@ forwardRulesApi.MapPut("/{id}", async (string id, ForwardRuleRequest request, Fo
     {
         return Results.BadRequest(new { error = ex.Message });
     }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.Json(new { error = $"保存失败: {ex.Message}" }, statusCode: 500);
+    }
 })
 .WithName("UpdateForwardRule");
 
@@ -485,15 +493,29 @@ forwardRulesApi.MapPatch("/{id}", async (string id, ForwardRuleToggleRequest req
     if (request is null)
         return Results.BadRequest(new { error = "请求体不能为空" });
 
-    var updated = await store.SetEnabledAsync(id, request.Enabled);
-    return updated ? Results.NoContent() : Results.NotFound();
+    try
+    {
+        var updated = await store.SetEnabledAsync(id, request.Enabled);
+        return updated ? Results.NoContent() : Results.NotFound();
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.Json(new { error = $"保存失败: {ex.Message}" }, statusCode: 500);
+    }
 })
 .WithName("ToggleForwardRule");
 
 forwardRulesApi.MapDelete("/{id}", async (string id, ForwardRuleStore store) =>
 {
-    var removed = await store.RemoveAsync(id);
-    return removed ? Results.NoContent() : Results.NotFound();
+    try
+    {
+        var removed = await store.RemoveAsync(id);
+        return removed ? Results.NoContent() : Results.NotFound();
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.Json(new { error = $"保存失败: {ex.Message}" }, statusCode: 500);
+    }
 })
 .WithName("DeleteForwardRule");
 
