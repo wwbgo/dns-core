@@ -2042,9 +2042,19 @@ tbody tr:hover .row-del { color: var(--err-fg); border-color: var(--err-line); b
     .state-row td { border: 0; padding: var(--sp-6) var(--sp-4); }
 
     /* 窄屏下"添加"按钮改为图标按钮，给输入框留出空间 */
-    .chip-input__row #addServerBtn span { display: none; }
+    .chip-input__row #addServerBtn span,
+    .chip-input__row #addForwardServerBtn span { display: none; }
 
-    .chip-input__row #addServerBtn { padding: var(--sp-2); }
+    .chip-input__row #addServerBtn,
+    .chip-input__row #addForwardServerBtn { padding: var(--sp-2); }
+
+    #forwardRulesTable tbody td[data-label='域名'] {
+        padding-right: 112px;
+    }
+
+    #forwardRulesTable .fwd-ip-list {
+        justify-content: flex-end;
+    }
 
     .quick-add { gap: var(--sp-1); }
 
@@ -2056,6 +2066,92 @@ tbody tr:hover .row-del { color: var(--err-fg); border-color: var(--err-line); b
     .tab { padding: var(--sp-2); gap: 6px; font-size: .85rem; }
 
     .tabpanel { gap: var(--sp-4); }
+}
+
+/* --- 域名转发规则 -------------------------------------------------------- */
+.chip--forward-add {
+    cursor: pointer;
+    background: var(--surface-2);
+    border-style: dashed;
+    color: var(--text-muted);
+    font-size: .8rem;
+    transition: border-color var(--dur) var(--ease), color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.chip--forward-add:hover:not(:disabled) {
+    border-color: var(--brand-500);
+    color: var(--brand-600);
+    background: var(--info-bg);
+}
+
+.chip--forward-add:disabled {
+    opacity: .45;
+    cursor: not-allowed;
+}
+
+.fwd-ip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.fwd-ip-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    font-family: var(--font-mono);
+    font-size: .78rem;
+    font-weight: 500;
+    color: var(--text);
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+}
+
+.fwd-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    font-size: .76rem;
+    font-weight: 600;
+    border-radius: var(--r-full);
+    white-space: nowrap;
+}
+
+.fwd-badge--global {
+    color: var(--info-fg);
+    background: var(--info-bg);
+    border: 1px solid var(--info-line);
+}
+
+.fwd-status {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    font-size: .76rem;
+    font-weight: 600;
+    border-radius: var(--r-full);
+    white-space: nowrap;
+}
+
+.fwd-status--on {
+    color: var(--ok-fg);
+    background: var(--ok-bg);
+    border: 1px solid var(--ok-line);
+}
+
+.fwd-status--off {
+    color: var(--text-muted);
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+}
+
+.is-disabled-row td:not(.col-actions) {
+    opacity: .6;
+}
+
+.text-subtle {
+    color: var(--text-subtle);
 }
 
 /* --- 打印 ---------------------------------------------------------------- */

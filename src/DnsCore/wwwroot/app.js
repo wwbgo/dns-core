@@ -3,6 +3,7 @@
 const API_BASE = '/api/dns';
 const CACHE_API = '/api/cache';
 const QPS_API = '/api/qps';
+const FORWARD_RULES_API = '/api/forward-rules';
 const API_KEY_STORAGE = 'dnscore.apiKey';
 const THEME_STORAGE = 'dnscore.theme';
 
@@ -106,7 +107,23 @@ const $ = {
     sourceSubmitIcon: document.getElementById('sourceSubmitIcon'),
     sourceSubmitText: document.getElementById('sourceSubmitText'),
     sourceCancelEditBtn: document.getElementById('sourceCancelEditBtn'),
-    hostsSourcesList: document.getElementById('hostsSourcesList')
+    hostsSourcesList: document.getElementById('hostsSourcesList'),
+
+    // 域名转发规则
+    forwardRuleForm: document.getElementById('forwardRuleForm'),
+    forwardFormTitle: document.getElementById('forwardFormTitle'),
+    forwardFormIcon: document.getElementById('forwardFormIcon'),
+    forwardRuleCount: document.getElementById('forwardRuleCount'),
+    forwardDomain: document.getElementById('forwardDomain'),
+    forwardServerChips: document.getElementById('forwardServerChips'),
+    forwardServerInput: document.getElementById('forwardServerInput'),
+    addForwardServerBtn: document.getElementById('addForwardServerBtn'),
+    forwardRemark: document.getElementById('forwardRemark'),
+    forwardSubmitBtn: document.getElementById('forwardSubmitBtn'),
+    forwardSubmitIcon: document.getElementById('forwardSubmitIcon'),
+    forwardSubmitText: document.getElementById('forwardSubmitText'),
+    cancelForwardEditBtn: document.getElementById('cancelForwardEditBtn'),
+    forwardRulesBody: document.getElementById('forwardRulesBody')
 };
 
 const VIEW_STORAGE = 'dnscore.activeView';
@@ -115,6 +132,11 @@ const DETAILS_STORAGE = 'dnscore.monitorOpen';
 // 上游配置的本地编辑状态；savedUpstream 用于"放弃修改"与脏检查
 let upstreamServers = [];
 let savedUpstream = null;
+
+// 域名转发规则状态（独立于全局上游脏状态）
+let forwardRules = [];
+let forwardRuleServers = [];
+let editingForwardRuleId = null;
 
 // --- 初始化 ---------------------------------------------------------------
 document.addEventListener('DOMContentLoaded', init);
@@ -176,9 +198,25 @@ function bindEvents() {
     $.sourceCancelEditBtn.addEventListener('click', resetHostsSourceForm);
     $.hostsSourcesList.addEventListener('click', handleHostsSourceAction);
 
-    document.querySelectorAll('.chip--add').forEach(btn => {
+    document.querySelectorAll('#upstreamForm .chip--add').forEach(btn => {
         btn.addEventListener('click', () => addServer(btn.dataset.ip));
     });
+
+    // 域名转发规则
+    $.forwardRuleForm.addEventListener('submit', handleSaveForwardRule);
+    $.cancelForwardEditBtn.addEventListener('click', resetForwardRuleForm);
+    $.addForwardServerBtn.addEventListener('click', () => addForwardServerFromInput());
+    $.forwardServerInput.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            addForwardServerFromInput();
+        }
+    });
+    document.querySelectorAll('.chip--forward-add').forEach(btn => {
+        btn.addEventListener('click', () => addForwardServer(btn.dataset.forwardIp));
+    });
+    $.forwardRulesBody.addEventListener('click', handleForwardRuleAction);
+    renderForwardServerChips();
 
     // 任何改动都触发脏检查，用于显示"未保存"提示
     ['change', 'input'].forEach(evt => {
@@ -275,7 +313,10 @@ async function loadViewData(viewId) {
             await loadHostsSources();
             break;
         case 'upstream':
-            await loadUpstreamSettings();
+            await Promise.all([
+                loadUpstreamSettings(),
+                loadForwardRules(true)
+            ]);
             break;
     }
 }
@@ -1061,7 +1102,7 @@ function renderServerChips() {
 function syncQuickAddButtons() {
     const enabled = $.enableUpstream.checked;
 
-    document.querySelectorAll('.chip--add').forEach(b => {
+    document.querySelectorAll('#upstreamForm .chip--add').forEach(b => {
         b.disabled = !enabled || upstreamServers.includes(b.dataset.ip);
     });
 }
@@ -1832,6 +1873,331 @@ async function runAutoRefresh() {
     } finally {
         autoRefreshInFlight = false;
         scheduleAutoRefresh();
+    }
+}
+
+// --- 域名转发规则 ---------------------------------------------------------
+async function loadForwardRules(silent = false) {
+    if (!silent) {
+        $.forwardRulesBody.innerHTML = '<tr class="state-row"><td colspan="5"><span class="spinner"></span> 加载中…</td></tr>';
+    }
+
+    try {
+        const response = await apiFetch(FORWARD_RULES_API);
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+        forwardRules = Array.isArray(data) ? data : [];
+        $.forwardRuleCount.textContent = forwardRules.length.toLocaleString();
+        renderForwardRules(forwardRules);
+    } catch (error) {
+        if (error.message !== 'Unauthorized') {
+            console.error('加载域名转发规则失败:', error);
+            $.forwardRulesBody.innerHTML = `<tr class="state-row state-row--error"><td colspan="5">加载失败: ${escapeHtml(error.message)}</td></tr>`;
+            if (!silent) showToast('加载域名转发规则失败', 'error');
+        }
+    }
+}
+
+function renderForwardRules(rules) {
+    if (rules.length === 0) {
+        $.forwardRulesBody.innerHTML = `
+            <tr class="state-row">
+                <td colspan="5">
+                    <div class="empty-state">
+                        <svg><use href="#i-globe"/></svg>
+                        <strong>暂无域名转发规则</strong>
+                        <span>为需要绕过本地泛域名、走公共 DNS 解析的子域名添加一条规则</span>
+                    </div>
+                </td>
+            </tr>`;
+        return;
+    }
+
+    $.forwardRulesBody.innerHTML = rules.map(rule => {
+        const domainDisplay = rule.domain.startsWith('*.')
+            ? `<span class="wild">*.</span>${escapeHtml(rule.domain.slice(2))}`
+            : escapeHtml(rule.domain);
+
+        const servers = Array.isArray(rule.upstreamDnsServers) ? rule.upstreamDnsServers : [];
+        const upstreamHtml = servers.length === 0
+            ? '<span class="fwd-badge fwd-badge--global">复用全局上游</span>'
+            : `<div class="fwd-ip-list">${servers.map(ip => `<span class="fwd-ip-tag">${escapeHtml(ip)}</span>`).join('')}</div>`;
+
+        const statusHtml = rule.enabled
+            ? '<span class="fwd-status fwd-status--on">已启用</span>'
+            : '<span class="fwd-status fwd-status--off">已停用</span>';
+
+        const remarkHtml = rule.remark
+            ? escapeHtml(rule.remark)
+            : '<span class="text-subtle">—</span>';
+
+        const toggleTitle = rule.enabled ? '停用规则' : '启用规则';
+        const toggleIcon = rule.enabled ? 'pause' : 'play';
+
+        return `
+            <tr data-rule-id="${escapeHtml(rule.id)}" class="${rule.enabled ? '' : 'is-disabled-row'}">
+                <td data-label="域名" class="domain-cell">${domainDisplay}</td>
+                <td data-label="目标上游">${upstreamHtml}</td>
+                <td data-label="状态">${statusHtml}</td>
+                <td data-label="备注">${remarkHtml}</td>
+                <td class="col-actions" data-label="操作">
+                    <div class="row-actions">
+                        <button type="button" class="btn btn--ghost btn--icon btn--sm fwd-toggle"
+                                data-id="${escapeHtml(rule.id)}" data-enabled="${rule.enabled ? 'true' : 'false'}"
+                                title="${toggleTitle}" aria-label="${toggleTitle} ${escapeHtml(rule.domain)}">
+                            <svg aria-hidden="true"><use href="#i-${toggleIcon}"/></svg>
+                        </button>
+                        <button type="button" class="btn btn--ghost btn--icon btn--sm fwd-edit"
+                                data-id="${escapeHtml(rule.id)}"
+                                title="编辑规则" aria-label="编辑 ${escapeHtml(rule.domain)}">
+                            <svg aria-hidden="true"><use href="#i-edit"/></svg>
+                        </button>
+                        <button type="button" class="btn btn--ghost btn--icon btn--sm row-del fwd-del"
+                                data-id="${escapeHtml(rule.id)}" data-domain="${escapeHtml(rule.domain)}"
+                                title="删除规则" aria-label="删除 ${escapeHtml(rule.domain)}">
+                            <svg aria-hidden="true"><use href="#i-trash"/></svg>
+                        </button>
+                    </div>
+                </td>
+            </tr>`;
+    }).join('');
+}
+
+function renderForwardServerChips() {
+    $.forwardServerChips.innerHTML = forwardRuleServers.map(ip => {
+        const safeIp = escapeHtml(ip);
+        return `
+            <span class="chip" role="listitem" data-ip="${safeIp}">
+                <span class="chip__text">${safeIp}</span>
+                <button type="button" class="chip__del" data-ip="${safeIp}" aria-label="移除 ${safeIp}">
+                    <svg aria-hidden="true"><use href="#i-x"/></svg>
+                </button>
+            </span>`;
+    }).join('');
+
+    $.forwardServerChips.querySelectorAll('.chip__del').forEach(btn => {
+        btn.addEventListener('click', () => removeForwardServer(btn.dataset.ip));
+    });
+
+    syncForwardQuickAddButtons();
+}
+
+function syncForwardQuickAddButtons() {
+    document.querySelectorAll('.chip--forward-add').forEach(btn => {
+        btn.disabled = forwardRuleServers.includes(btn.dataset.forwardIp);
+    });
+}
+
+function addForwardServerFromInput() {
+    const value = $.forwardServerInput.value.trim();
+    if (!value) return;
+
+    if (addForwardServer(value)) {
+        $.forwardServerInput.value = '';
+        $.forwardServerInput.setAttribute('aria-invalid', 'false');
+    }
+}
+
+function addForwardServer(ip) {
+    const value = (ip || '').trim();
+
+    if (!isValidIp(value)) {
+        showToast(`无效的 IP 地址: ${value}`, 'error');
+        $.forwardServerInput.setAttribute('aria-invalid', 'true');
+        return false;
+    }
+
+    if (forwardRuleServers.includes(value)) {
+        showToast(`${value} 已在规则上游列表中`, 'info');
+        return false;
+    }
+
+    if (isLoopback(value)) {
+        showToast('不能将上游指向本机地址，会形成查询环路', 'error');
+        return false;
+    }
+
+    if (forwardRuleServers.length >= 16) {
+        showToast('单条规则最多配置 16 个上游服务器', 'error');
+        return false;
+    }
+
+    forwardRuleServers.push(value);
+    renderForwardServerChips();
+    return true;
+}
+
+function removeForwardServer(ip) {
+    forwardRuleServers = forwardRuleServers.filter(s => s !== ip);
+    renderForwardServerChips();
+}
+
+function resetForwardRuleForm() {
+    editingForwardRuleId = null;
+    forwardRuleServers = [];
+    $.forwardRuleForm.reset();
+    $.forwardServerInput.value = '';
+    $.forwardServerInput.setAttribute('aria-invalid', 'false');
+    $.forwardFormTitle.textContent = '域名转发规则';
+    $.forwardFormIcon.setAttribute('href', '#i-globe');
+    $.forwardSubmitText.textContent = '添加规则';
+    $.forwardSubmitIcon.setAttribute('href', '#i-plus');
+    $.cancelForwardEditBtn.hidden = true;
+    renderForwardServerChips();
+}
+
+function startEditForwardRule(rule) {
+    editingForwardRuleId = rule.id;
+    $.forwardDomain.value = rule.domain;
+    $.forwardRemark.value = rule.remark || '';
+    forwardRuleServers = Array.isArray(rule.upstreamDnsServers) ? [...rule.upstreamDnsServers] : [];
+    $.forwardServerInput.value = '';
+    $.forwardFormTitle.textContent = `编辑转发规则：${rule.domain}`;
+    $.forwardFormIcon.setAttribute('href', '#i-edit');
+    $.forwardSubmitText.textContent = '保存修改';
+    $.forwardSubmitIcon.setAttribute('href', '#i-check');
+    $.cancelForwardEditBtn.hidden = false;
+    renderForwardServerChips();
+    $.forwardDomain.focus();
+}
+
+async function handleSaveForwardRule(e) {
+    e.preventDefault();
+
+    // 若用户在输入框填了 IP 还没按回车，自动吸收进来
+    const pendingIp = $.forwardServerInput.value.trim();
+    if (pendingIp && !addForwardServer(pendingIp)) {
+        return;
+    }
+    if (pendingIp) {
+        $.forwardServerInput.value = '';
+    }
+
+    const domain = $.forwardDomain.value.trim();
+    if (!domain) {
+        showToast('请输入域名', 'error');
+        $.forwardDomain.focus();
+        return;
+    }
+
+    const existingRule = editingForwardRuleId
+        ? forwardRules.find(r => r.id === editingForwardRuleId)
+        : null;
+
+    const payload = {
+        domain,
+        upstreamDnsServers: [...forwardRuleServers],
+        enabled: existingRule ? existingRule.enabled : true,
+        remark: $.forwardRemark.value.trim() || null
+    };
+
+    $.forwardSubmitBtn.disabled = true;
+    try {
+        const isEdit = !!editingForwardRuleId;
+        const url = isEdit
+            ? `${FORWARD_RULES_API}/${encodeURIComponent(editingForwardRuleId)}`
+            : FORWARD_RULES_API;
+        const response = await apiFetch(url, {
+            method: isEdit ? 'PUT' : 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.error || `HTTP ${response.status}`);
+        }
+
+        resetForwardRuleForm();
+        await loadForwardRules(true);
+        loadCacheStats();
+        showToast(isEdit ? '转发规则已更新并生效' : '转发规则已添加并生效', 'success');
+    } catch (error) {
+        if (error.message !== 'Unauthorized') {
+            console.error('保存域名转发规则失败:', error);
+            showToast(`保存失败: ${error.message}`, 'error');
+        }
+    } finally {
+        $.forwardSubmitBtn.disabled = false;
+    }
+}
+
+async function handleForwardRuleAction(e) {
+    const toggleBtn = e.target.closest('.fwd-toggle');
+    if (toggleBtn) {
+        const id = toggleBtn.dataset.id;
+        const nextEnabled = toggleBtn.dataset.enabled !== 'true';
+        await toggleForwardRule(id, nextEnabled);
+        return;
+    }
+
+    const editBtn = e.target.closest('.fwd-edit');
+    if (editBtn) {
+        const rule = forwardRules.find(r => r.id === editBtn.dataset.id);
+        if (rule) startEditForwardRule(rule);
+        return;
+    }
+
+    const delBtn = e.target.closest('.fwd-del');
+    if (delBtn) {
+        await deleteForwardRule(delBtn.dataset.id, delBtn.dataset.domain);
+    }
+}
+
+async function toggleForwardRule(id, enabled) {
+    try {
+        const response = await apiFetch(`${FORWARD_RULES_API}/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled })
+        });
+
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.error || `HTTP ${response.status}`);
+        }
+
+        await loadForwardRules(true);
+        loadCacheStats();
+        showToast(enabled ? '转发规则已启用' : '转发规则已停用', 'success');
+    } catch (error) {
+        if (error.message !== 'Unauthorized') {
+            console.error('切换转发规则状态失败:', error);
+            showToast(`操作失败: ${error.message}`, 'error');
+        }
+    }
+}
+
+async function deleteForwardRule(id, domain) {
+    if (!confirm(`确定删除域名转发规则 "${domain}" 吗？\n删除后将恢复按本地记录与默认上游解析。`)) {
+        return;
+    }
+
+    try {
+        const response = await apiFetch(`${FORWARD_RULES_API}/${encodeURIComponent(id)}`, {
+            method: 'DELETE'
+        });
+
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.error || `HTTP ${response.status}`);
+        }
+
+        if (editingForwardRuleId === id) {
+            resetForwardRuleForm();
+        }
+
+        await loadForwardRules(true);
+        loadCacheStats();
+        showToast(`已删除转发规则: ${domain}`, 'success');
+    } catch (error) {
+        if (error.message !== 'Unauthorized') {
+            console.error('删除转发规则失败:', error);
+            showToast(`删除失败: ${error.message}`, 'error');
+        }
     }
 }
 

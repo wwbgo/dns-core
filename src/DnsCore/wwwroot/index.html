@@ -673,6 +673,105 @@
                 </div>
             </section>
 
+            <!-- 域名转发规则（条件转发 / 泛域名放行） -->
+            <section class="panel" id="forwardRulesPanel">
+                <div class="panel__head">
+                    <h2 class="panel__title">
+                        <svg aria-hidden="true"><use id="forwardFormIcon" href="#i-globe"/></svg>
+                        <span id="forwardFormTitle">域名转发规则</span>
+                    </h2>
+                    <span class="count-badge">
+                        <span id="forwardRuleCount">0</span> 条
+                    </span>
+                </div>
+
+                <div class="callout">
+                    <svg aria-hidden="true"><use href="#i-info"/></svg>
+                    <p>命中规则的域名会跳过本地泛域名记录与本地 NODATA，把该域名的全部记录类型（A / AAAA / CNAME / TXT 等）转发至指定上游或全局上游解析。规则保存后立即生效并自动清空 DNS 缓存。</p>
+                </div>
+
+                <form id="forwardRuleForm" novalidate>
+                    <div class="form-grid">
+                        <div class="field field--wide">
+                            <label for="forwardDomain">域名 <span class="req" aria-hidden="true">*</span></label>
+                            <input type="text" id="forwardDomain" name="forwardDomain" required
+                                   autocomplete="off" spellcheck="false"
+                                   placeholder="sub.example.com 或 *.cloud.example.com"
+                                   aria-describedby="forwardDomainHint">
+                            <small id="forwardDomainHint" class="field__hint">支持精确子域名或更具体的泛域名（优先级：精确 &gt; 更具体泛域名 &gt; 较宽泛泛域名）</small>
+                        </div>
+
+                        <div class="field field--wide">
+                            <label for="forwardServerInput">指定上游 DNS（可选）</label>
+                            <div class="chip-input">
+                                <div id="forwardServerChips" class="chip-input__chips" role="list"></div>
+                                <div class="chip-input__row">
+                                    <input type="text" id="forwardServerInput" inputmode="numeric"
+                                           autocomplete="off" spellcheck="false"
+                                           placeholder="输入公共 DNS IP 后回车，如 223.5.5.5"
+                                           aria-describedby="forwardServerHint">
+                                    <button type="button" id="addForwardServerBtn" class="btn btn--secondary btn--sm">
+                                        <svg aria-hidden="true"><use href="#i-plus"/></svg>
+                                        <span>添加</span>
+                                    </button>
+                                </div>
+                            </div>
+                            <small id="forwardServerHint" class="field__hint">
+                                留空则复用上方全局上游 DNS；显式填写公共 DNS 时，即使全局转发关闭也会走此规则指定的上游。
+                            </small>
+                        </div>
+                    </div>
+
+                    <div class="quick-add" id="forwardQuickAdd">
+                        <span class="quick-add__label">快捷添加</span>
+                        <button type="button" class="chip chip--forward-add" data-forward-ip="223.5.5.5">阿里 223.5.5.5</button>
+                        <button type="button" class="chip chip--forward-add" data-forward-ip="119.29.29.29">腾讯 119.29.29.29</button>
+                        <button type="button" class="chip chip--forward-add" data-forward-ip="1.1.1.1">Cloudflare 1.1.1.1</button>
+                        <button type="button" class="chip chip--forward-add" data-forward-ip="8.8.8.8">Google 8.8.8.8</button>
+                    </div>
+
+                    <div class="form-grid">
+                        <div class="field field--wide">
+                            <label for="forwardRemark">备注</label>
+                            <input type="text" id="forwardRemark" name="forwardRemark"
+                                   autocomplete="off"
+                                   placeholder="可选，例如：服务已迁移至公有云">
+                        </div>
+                    </div>
+
+                    <div class="form-actions">
+                        <button type="submit" class="btn btn--primary" id="forwardSubmitBtn">
+                            <svg aria-hidden="true"><use id="forwardSubmitIcon" href="#i-plus"/></svg>
+                            <span id="forwardSubmitText">添加规则</span>
+                        </button>
+                        <button type="button" class="btn btn--secondary" id="cancelForwardEditBtn" hidden>
+                            <svg aria-hidden="true"><use href="#i-x"/></svg>
+                            <span>取消编辑</span>
+                        </button>
+                    </div>
+                </form>
+
+                <div class="table-wrap">
+                    <table id="forwardRulesTable">
+                        <caption class="sr-only">域名转发规则列表</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">域名</th>
+                                <th scope="col">目标上游</th>
+                                <th scope="col">状态</th>
+                                <th scope="col">备注</th>
+                                <th scope="col" class="col-actions">操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="forwardRulesBody">
+                            <tr class="state-row">
+                                <td colspan="5"><span class="spinner" aria-hidden="true"></span> 加载中…</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
             </section>
 
         </main>
